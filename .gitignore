@@ -1,0 +1,29 @@
+# Build output
+build/
+out/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.dll.a
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.exe
+*.dll
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# AI-cfgs
+.claude/
+.codex/
+.opencode/
+
+# Logs and temp files
+*.log
+lambdahook-log.txt
