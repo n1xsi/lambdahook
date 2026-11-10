@@ -1,5 +1,6 @@
 <h1 align="center">
-  <img src="https://i.imgur.com/KfSK09T.jpeg" width="20%">
+  <img width="20%" src="https://github.com/user-attachments/assets/fabd9837-fd04-400e-b139-1e844a59a8d0" alt="logo"/>
+
   
   lambdahook
 
