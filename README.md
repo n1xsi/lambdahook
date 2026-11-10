@@ -19,7 +19,7 @@ Based on [8dcc](https://github.com/8dcc/hl-cheat) and [UnkwUsr](https://github.c
 ## Available features
 
 <div align="center">
-  <img width="50%" src="https://github.com/user-attachments/assets/4182383d-717f-4a81-9345-9faf24e96797" />
+  <img width="50%" src="https://github.com/user-attachments/assets/eff105e8-921b-40de-a5fa-b3763257ef8b" />
 </div>
 
 <h3> only in dod <img src="https://shared.fastly.steamstatic.com/community_assets/images/apps/30/aadc0ce51ff6ba2042d633f8ec033b0de62091d0.jpg" align="top" width="3%">: </h3>
@@ -46,6 +46,8 @@ compile [injector.c](injector/injector.c) ⟶ add built cheat dll to the same di
 
 ## Logs
 Logs about inject, hooks and some features are written here: `C:\lambdahook-log.txt`
+
+Also you can debug everything about grenade prediction in console (`cv_grenade_esp 2`).
 
 ## How to build
 
