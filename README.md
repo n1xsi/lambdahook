@@ -52,11 +52,11 @@ Also you can debug everything about grenade prediction in console (`cv_grenade_e
 
 ## How to build
 
-In windows 10 I use `mingw32` and `ninja`:
+In windows 10 I use `mingw32` with cmake:
 ```bash
-export PATH="/c/msys64/mingw32/bin:$PATH" && cd "C:\path\to\lambdahook\build" && /c/msys64/mingw32/bin/ninja.exe 2>&1
+$env:PATH = "C:\msys64\mingw32\bin;$env:PATH"; cmake --build "C:\path\to\lambdahook\build"
 ```
 
-Result will be here: `build/bin/liblambdahook.dll`
+Result will be here: `lambdahook/build/bin/liblambdahook.dll`
 
 Also you can use the finished dll of cheat in [releases](https://github.com/n1xsi/lambdahook/releases) page.
