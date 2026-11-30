@@ -9,9 +9,9 @@
   [![Platform](https://custom-icon-badges.demolab.com/badge/Windows-1a1a1a?logo=windows&style=for-the-badge)](#)
 </h1>
 
-Windows cheat for GoldSRC-games after 25th anniversary update.
+Windows cheat for GoldSRC-games updated for 25th Anniversary Update.
 
-Based on [8dcc](https://github.com/8dcc/hl-cheat) and [UnkwUsr](https://github.com/UnkwUsr/hlhax) sources. They didn't want to update the sources, so I did it myself and made some improvements.
+Based on [8dcc](https://github.com/8dcc/hl-cheat) and [UnkwUsr](https://github.com/UnkwUsr/hlhax) sources. They didn't want to update the sources, so I did it myself and made some improvements. Also special thanks to [whamemer](https://github.com/whamemer/dod13-client).
 
 > [!WARNING]
 > Cheat is under development.
@@ -43,7 +43,7 @@ Based on [8dcc](https://github.com/8dcc/hl-cheat) and [UnkwUsr](https://github.c
 > If your ESP works incorrectly in DoD - just press button "M" to toggle map and fix ESP with boxes and names.
 
 ### Also cheat has its own **injector**:
-compile [injector.c](injector/injector.c) ⟶ add built cheat dll to the same dir ⟶ start game ⟶ start injector.exe
+compile [injector.c](injector/inject.c) ⟶ add built cheat dll to the same dir ⟶ start game ⟶ start inject.exe
 
 ## Logs
 Logs about inject, hooks and some features are written here: `C:\lambdahook-log.txt`
