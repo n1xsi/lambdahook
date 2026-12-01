@@ -32,6 +32,8 @@ DECL_CVAR(nospread);
 DECL_CVAR(clmove);
 DECL_CVAR(fov_circle);
 DECL_CVAR(grenade_esp);
+DECL_CVAR(grenade_fuse);
+DECL_CVAR(grenade_circle);
 
 bool cvars_init(void) {
     REGISTER_CVAR(bhop, 0);
@@ -66,6 +68,15 @@ bool cvars_init(void) {
     REGISTER_CVAR(clmove, 0);
     REGISTER_CVAR(fov_circle, 0);
     REGISTER_CVAR(grenade_esp, 0);
+    /* DoD grenade fuse in seconds. ShootPickup sets dmgtime = +5.0 and the
+     * 0.1s think tick detonates shortly after, so ~5.1 matches the real
+     * explosion. Tune in-game if the countdown drifts (cv_grenade_fuse). */
+    REGISTER_CVAR(grenade_fuse, 5.1);
+    /* Visual radius of the danger circle, in world units. The real DoD damage
+     * radius is 450 (180 dmg x 2.5, DMG_BLAST); damage is computed with that
+     * value and the circle now matches it by default. Set to 0 to hide the
+     * circle, or lower it for a tighter visual aid. */
+    REGISTER_CVAR(grenade_circle, 450);
 
     return true;
 }

@@ -59,6 +59,8 @@ DECL_CVAR_EXTERN(nospread);
 DECL_CVAR_EXTERN(clmove);
 DECL_CVAR_EXTERN(fov_circle);
 DECL_CVAR_EXTERN(grenade_esp);
+DECL_CVAR_EXTERN(grenade_fuse);
+DECL_CVAR_EXTERN(grenade_circle);
 
 /*----------------------------------------------------------------------------*/
 
