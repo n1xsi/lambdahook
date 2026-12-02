@@ -18,7 +18,7 @@ void load(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    printf("lambdahook: Injected.\n");
+    printf("lambdahook: Injected. build=%s %s\n", __DATE__, __TIME__);
     fflush(stdout);
 
     /* Initialize globals/interfaces */
