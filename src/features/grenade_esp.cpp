@@ -17,19 +17,58 @@
 #define GE_MAX_TRACKED    32
 #define GE_MAX_TRAJ       256
 #define GE_SIM_DT         0.025f
-#define GE_DEFAULT_FUSE   4.0f
+/* Fallback fuse if cv_grenade_fuse is unset/invalid. DoD: ShootPickup sets
+ * dmgtime = time + 5.0 and the 0.1s think tick detonates right after, so a
+ * real grenade explodes ~5.1-5.2s after it spawns (throw). */
+#define GE_DEFAULT_FUSE   5.1f
 #define GE_DEFAULT_GRAVITY 800.0f
 #define GE_STOP_SPEED     60.0f
-#define GE_CIRCLE_RADIUS  120.0f
+#define GE_CIRCLE_RADIUS  450.0f   /* default visual radius = real DoD (cv_grenade_circle) */
 #define GE_CIRCLE_SEGS    24
 #define GE_PI             3.14159265358979f
-#define GE_DMG_BASE       150.0f
-#define GE_DMG_RADIUS     500.0f
+/* Verified against DoD source + binary: gSkillData.plrDmgHandGrenade = 180.0
+ * (dod.dll writes 0x43340000 to 0x10142574), and RadiusDamage uses
+ * radius = dmg * 2.5 for DMG_BLAST -> 450. Linear falloff:
+ * dmg * (1 - dist / radius); point-blank (<10 units) always full damage. */
+#define GE_DMG_BASE       180.0f   /* DoD frag point-blank damage (gSkillData) */
+#define GE_DMG_RADIUS     450.0f   /* DoD frag damage radius (180 * 2.5)       */
 
-/* GoldSrc movetypes */
+/* How long a slot may stay "untracked" before its state is fully cleared.
+ * Guards against one-frame entity flicker and makes entity-slot reuse start
+ * from a clean slate (no stale bounce-latch / first_seen inheritance). */
+#define GE_CLEAR_GRACE    0.5f
+
+/* If a tracked slot's origin jumps farther than this in a single frame, the
+ * slot was reused by a different grenade entity -> treat it as brand new.
+ * Far above any per-frame grenade movement, so no false positives. */
+#define GE_SLOT_JUMP_DIST 256.0f
+
+/* GoldSrc movetypes (HLSDK const.h). DoD grenades: MOVETYPE_BOUNCE (10) while
+ * flying, MOVETYPE_STEP (4) once they come to rest; dropped pickups are TOSS. */
 #define MOVETYPE_NONE    0
+#define MOVETYPE_STEP    4
 #define MOVETYPE_TOSS    6
 #define MOVETYPE_BOUNCE  10
+
+/* A grenade is "static" (residual/stuck/map-placed) if its velocity stays
+ * below this threshold. Real thrown grenades move at ~500+ units/s. */
+#define GE_STATIC_SPEED  20.0f
+
+/* Effective fuse: cv_grenade_fuse if set to a sane value, else the default. */
+static float ge_fuse(void) {
+    if (cv_grenade_fuse && cv_grenade_fuse->value >= 0.5f)
+        return cv_grenade_fuse->value;
+    return GE_DEFAULT_FUSE;
+}
+
+/* Visual danger-circle radius: cv_grenade_circle if registered, else the
+ * default. A value <= 0 hides the circle. The damage radius (GE_DMG_RADIUS)
+ * is independent and always the real 450. */
+static float ge_circle_radius(void) {
+    if (cv_grenade_circle)
+        return cv_grenade_circle->value;
+    return GE_CIRCLE_RADIUS;
+}
 
 /*----------------------------------------------------------------------------*/
 /* Model name matching via engine studio API                                  */
@@ -151,17 +190,72 @@ static int ge_predict(vec3_t start, vec3_t startvel, float sim_time,
 }
 
 /*----------------------------------------------------------------------------*/
-/* Damage estimation — simple distance falloff, no trace                      */
-/* The predicted detonation point is approximate anyway; a trace from a       */
-/* future point that doesn't exist yet is unreliable. Just show distance dmg. */
+/* Line-of-sight check: does world geometry block the line from -> to?         */
+/* Players are ignored (EV_SetSolidPlayers(-1)) so only walls/brushes block.   */
 
-static float ge_estimate_damage(vec3_t grenade_pos, vec3_t player_pos) {
-    vec3_t diff = vec_sub(grenade_pos, player_pos);
+/* LOS between the detonation point and the local player, using elevated
+ * endpoints. Hull-2 traces hang ~36 units below the trace line, so tracing
+ * ground-level -> feet always clips the floor and reads as "blocked" (this
+ * made damage 0 everywhere). Lift the start above the blast point and aim at
+ * the player's eyes instead. */
+#define GE_LOS_START_LIFT 48.0f
+
+/* Robust eye-position helper. EV_LocalPlayerViewheight is declared float*
+ * (scalar) in the SDK, but the engine may write either a scalar into [0] or a
+ * vector into [2] depending on build. A real eye height is ~36 (ducked) to
+ * ~64 (standing); anything outside [30,80] is garbage (the engine was observed
+ * writing 22/18/14 there), so fall through to the duck-aware constant. */
+static float ge_eye_height(void) {
+    vec3_t view_ofs = { 0.0f, 0.0f, 0.0f };
+    i_engine->pEventAPI->EV_LocalPlayerViewheight(view_ofs);
+
+    if (view_ofs[2] >= 30.0f && view_ofs[2] <= 80.0f)
+        return view_ofs[2];               /* vector write: z = height */
+    if (view_ofs[0] >= 30.0f && view_ofs[0] <= 80.0f)
+        return view_ofs[0];               /* scalar write: x = height */
+
+    int ducking = i_engine->pEventAPI->EV_LocalPlayerDucking();
+    return ducking ? 36.0f : 64.0f;       /* sane fallback */
+}
+
+static bool ge_damage_los_blocked(vec3_t det_pos, vec3_t player_origin,
+                                  pmtrace_t* out_tr) {
+    vec3_t start = { det_pos[0], det_pos[1], det_pos[2] + GE_LOS_START_LIFT };
+    vec3_t end   = { player_origin[0], player_origin[1],
+                     player_origin[2] + ge_eye_height() };
+
+    i_engine->pEventAPI->EV_PushPMStates();
+    i_engine->pEventAPI->EV_SetSolidPlayers(-1);
+    i_engine->pEventAPI->EV_SetTraceHull(2);
+    pmtrace_t tr;
+    pmtrace_t* ptr = out_tr ? out_tr : &tr;
+    if (out_tr)
+        memset(out_tr, 0, sizeof(*out_tr));
+    i_engine->pEventAPI->EV_PlayerTrace(start, end, 0, -1, ptr);
+    i_engine->pEventAPI->EV_PopPMStates();
+    return ptr->fraction < 1.0f;
+}
+
+/*----------------------------------------------------------------------------*/
+/* Damage at a detonation point.                                              */
+/* Requirement: damage through a wall must be 0. So we trace line-of-sight     */
+/* from the PREDICTED detonation point to the player; if a wall blocks it the  */
+/* player takes 0. Otherwise a distance falloff from that point.               */
+
+static float ge_compute_damage(vec3_t det_pos, vec3_t player_pos) {
+    vec3_t diff = vec_sub(det_pos, player_pos);
     float dist = ge_vec_len(diff);
 
     if (dist > GE_DMG_RADIUS)
         return 0.0f;
 
+    /* Wall between the detonation point and the player? Then 0 damage.
+     * DoD exception: point-blank (<10 units) always damages, even if the
+     * trace clips something (mirrors RadiusDamage's dist<10 bypass). */
+    if (dist >= 10.0f && ge_damage_los_blocked(det_pos, player_pos, NULL))
+        return 0.0f;
+
+    /* DoD linear falloff: dmg * (1 - dist / radius). */
     float dmg = GE_DMG_BASE * (1.0f - dist / GE_DMG_RADIUS);
     if (dmg < 0.0f)
         dmg = 0.0f;
@@ -238,14 +332,40 @@ static void ge_draw_warning(vec3_t det_pos, float dmg, float remain) {
 }
 
 /*----------------------------------------------------------------------------*/
-/* Saved origin for velocity estimation (per entity index)                    */
+/* Per-slot tracking state.                                                    */
+/* Cleared as a whole (ge_clear_slot) when a slot goes stale, so entity-slot   */
+/* reuse never inherits state from a previous grenade.                         */
 
 static vec3_t g_prev_origin[GE_MAX_ENTS];
 static float  g_prev_time[GE_MAX_ENTS];
 static bool   g_prev_valid[GE_MAX_ENTS];
 static float  g_first_seen[GE_MAX_ENTS];
-static int    g_last_msgnum[GE_MAX_ENTS];
 static bool   g_was_bounce[GE_MAX_ENTS];
+static bool   g_exploded[GE_MAX_ENTS];     /* fuse expired -> stop warning   */
+static float  g_last_tracked[GE_MAX_ENTS]; /* time slot was last tracked     */
+static float  g_last_state_log[GE_MAX_ENTS]; /* rate-limit per-slot state log */
+
+/* Position history for movement detection (kept for every grenade-like
+ * entity, tracked or not). A thrown grenade moves; static corpses (post-blast
+ * leftovers, grenades stuck in geometry, map-placed grenade models) never do.
+ * Movement speed gates the BOUNCE latch so static entities never get a
+ * countdown. */
+static vec3_t g_seen_pos[GE_MAX_ENTS];
+static float  g_seen_time[GE_MAX_ENTS];
+static bool   g_seen_valid[GE_MAX_ENTS];
+
+static void ge_clear_slot(int i) {
+    g_prev_valid[i]     = false;
+    g_was_bounce[i]     = false;
+    g_exploded[i]       = false;
+    g_first_seen[i]     = 0.0f;
+    g_last_tracked[i]   = 0.0f;
+    g_prev_time[i]      = 0.0f;
+    g_last_state_log[i] = 0.0f;
+    g_seen_valid[i]     = false;
+    if (cv_grenade_esp && cv_grenade_esp->value >= 2.0f)
+        printf("[ge] #%d slot cleared\n", i);
+}
 
 /*----------------------------------------------------------------------------*/
 /* Recon / debug mode                                                         */
@@ -272,13 +392,13 @@ static void ge_recon(float curtime) {
         if (!is_gren && !was_tracked)
             continue;
 
-        i_engine->Con_Printf(
-            "[ge] #%d  mdl=%-30s  mt=%d  msg=%d  "
-            "org=(%.0f %.0f %.0f)  midx=%d  ef=%d\n",
-            i, mdl_name, ent->curstate.movetype,
-            ent->curstate.messagenum,
-            ent->origin[0], ent->origin[1], ent->origin[2],
-            ent->curstate.modelindex, ent->curstate.effects);
+        printf("[ge] #%d  mdl=%-30s  mt=%d  msg=%d  "
+               "org=(%.0f %.0f %.0f)  midx=%d  ef=%d  spd=%.0f\n",
+               i, mdl_name, ent->curstate.movetype,
+               ent->curstate.messagenum,
+               ent->origin[0], ent->origin[1], ent->origin[2],
+               ent->curstate.modelindex, ent->curstate.effects,
+               ge_vec_len(ent->curstate.velocity));
     }
 }
 
@@ -305,53 +425,123 @@ void grenade_esp(void) {
 
     int maxcl = i_engine->GetMaxClients();
 
-    /* Mark all slots as "not seen this frame" */
-    static bool g_seen_this_frame[GE_MAX_ENTS];
-    memset(g_seen_this_frame, 0, sizeof(g_seen_this_frame));
-
     for (int i = maxcl + 1; i < GE_MAX_ENTS; i++) {
         cl_entity_t* ent = i_engine->GetEntityByIndex(i);
-        if (!ent || !ent->model)
-            continue;
 
-        const char* mdl_name = ge_get_model_name(ent);
-        if (!ge_is_grenade_model(mdl_name))
+        /* Is this slot currently holding a grenade-like entity? */
+        bool is_gren = false;
+        if (ent && ent->model)
+            is_gren = ge_is_grenade_model(ge_get_model_name(ent));
+
+        if (!is_gren) {
+            /* Slot is empty / no longer a grenade. Drop stale tracking state
+             * after a grace period so entity-slot reuse starts clean, while a
+             * brief one-frame flicker doesn't wipe a live grenade's countdown. */
+            if ((g_prev_valid[i] || g_was_bounce[i]) &&
+                curtime - g_last_tracked[i] > GE_CLEAR_GRACE)
+                ge_clear_slot(i);
             continue;
+        }
 
         vec3_t origin;
         vec_copy(origin, ent->origin);
-
         if (vec_is_zero(origin))
             continue;
 
         int mt = ent->curstate.movetype;
-        if (mt == MOVETYPE_NONE)
-            continue;
 
-        /* Remember if we ever saw this entity as BOUNCE (thrown grenade).
-         * Only track grenades that were thrown, not pickups/drops. */
-        if (mt == MOVETYPE_BOUNCE)
+        /* MOVETYPE_NONE = dropped / static pickup, never a live projectile. */
+        if (mt == MOVETYPE_NONE) {
+            if (g_prev_valid[i] && curtime - g_last_tracked[i] > GE_CLEAR_GRACE)
+                ge_clear_slot(i);
+            continue;
+        }
+
+        /* MOVETYPE_TOSS = dropped pickup spinning in place. It must NEVER get
+         * a countdown, even when the slot still carries a stale latch from a
+         * previously thrown grenade that reused this entity slot — that leak
+         * produced bogus 60s+ "countdowns" and phantom explosions on pickups.
+         * Clear slot state (once — the clear itself is what removes the latch,
+         * so later frames find it clean) and skip. */
+        if (mt == MOVETYPE_TOSS) {
+            if (g_was_bounce[i] || g_prev_valid[i] || g_exploded[i])
+                ge_clear_slot(i);
+            continue;
+        }
+
+        /* Movement detection. A thrown grenade moves; static entities
+         * (post-blast corpses, grenades stuck in geometry, map-placed grenade
+         * models) do not. Speed comes from curstate.velocity or from a
+         * position delta over the last frames, whichever is larger. */
+        float move_spd = ge_vec_len(ent->curstate.velocity);
+        if (g_seen_valid[i]) {
+            float dt = curtime - g_seen_time[i];
+            if (dt > 0.01f) {
+                float delta_spd =
+                    ge_vec_len(vec_sub(origin, g_seen_pos[i])) / dt;
+                if (delta_spd > move_spd)
+                    move_spd = delta_spd;
+            }
+        }
+        vec_copy(g_seen_pos[i], origin);
+        g_seen_time[i] = curtime;
+        g_seen_valid[i] = true;
+
+        /* Slot reuse: if this slot is still marked exploded (a leftover corpse
+         * from a previous grenade) but the entity is now moving, a fresh
+         * grenade took this slot -> reset so it gets its own countdown. */
+        if (g_exploded[i] && move_spd > GE_STATIC_SPEED)
+            ge_clear_slot(i);
+
+        /* A thrown grenade is MOVETYPE_BOUNCE. Latch it — but only while it is
+         * actually moving — so tracking survives brief movetype changes (e.g.
+         * landing, BOUNCE -> STEP). Static corpses and dropped pickups (TOSS)
+         * never latch, so they never get a countdown. */
+        if (mt == MOVETYPE_BOUNCE && move_spd > GE_STATIC_SPEED)
             g_was_bounce[i] = true;
         if (!g_was_bounce[i])
             continue;
 
-        g_seen_this_frame[i] = true;
+        /* Detect entity-slot reuse: if we were tracking something here but the
+         * position jumped (a different grenade spawned elsewhere), start over. */
+        if (g_prev_valid[i]) {
+            vec3_t jump = vec_sub(origin, g_prev_origin[i]);
+            if (ge_vec_len(jump) > GE_SLOT_JUMP_DIST)
+                ge_clear_slot(i);
+        }
 
-        /* First time seeing this grenade? */
+        /* Actively tracking this slot this frame. */
+        g_last_tracked[i] = curtime;
+
+        /* First frame of a (new) grenade: seed velocity-estimate state. */
         if (!g_prev_valid[i]) {
             vec_copy(g_prev_origin[i], origin);
-            g_prev_time[i]    = curtime;
-            g_prev_valid[i]   = true;
-            g_first_seen[i]   = curtime;
-            g_last_msgnum[i]  = ent->curstate.messagenum;
+            g_prev_time[i]  = curtime;
+            g_prev_valid[i] = true;
+            g_first_seen[i] = curtime;
+            g_exploded[i]   = false;
+            if (cv_grenade_esp->value >= 2.0f)
+                printf("[ge] #%d t=%.1f track start (thrown) org=(%.0f %.0f %.0f)\n",
+                       i, curtime, origin[0], origin[1], origin[2]);
             continue; /* need at least 2 frames for velocity */
         }
 
-        /* Kill grenade after fuse expires + 1s grace period */
         float age = curtime - g_first_seen[i];
-        if (age > GE_DEFAULT_FUSE + 1.0f) {
-            g_prev_valid[i] = false;
-            g_was_bounce[i] = false;
+        float fuse = ge_fuse();
+
+        /* Fuse already expired: the grenade has (probably) detonated. Stop the
+         * active warning (no countdown / trajectory) but keep the slot marked
+         * so its state is cleared cleanly once the entity disappears. This is
+         * the fix for the old "infinite countdown" bug: it used to reset here
+         * and restart the fuse on a stationary entity, forever. */
+        if (age >= fuse) {
+            if (!g_exploded[i]) {
+                g_exploded[i] = true;
+                if (cv_grenade_esp->value >= 2.0f)
+                    printf("[ge] #%d exploded (fuse expired) age=%.2f\n", i, age);
+            }
+            vec_copy(g_prev_origin[i], origin);
+            g_prev_time[i] = curtime;
             continue;
         }
 
@@ -371,47 +561,77 @@ void grenade_esp(void) {
         vec_copy(g_prev_origin[i], origin);
         g_prev_time[i] = curtime;
 
-        float remain = GE_DEFAULT_FUSE - age;
+        float remain = fuse - age;
         if (remain <= 0.0f)
             remain = 0.1f;
 
-        float ent_grav = ent->curstate.gravity;
-        float ent_fric = ent->curstate.friction;
-
-        /* Predict trajectory */
+        /* Detonation point. A grenade that is actually moving is predicted
+         * forward; a grenade at rest (landed / residual corpse) detonates
+         * exactly where it lies. Predicting a stationary grenade makes the sim
+         * drop it through the floor (org z=59 -> det z=0), so the LOS trace
+         * starts inside geometry and always reads "blocked" — that is what
+         * made damage 0 for a nearby, already-landed grenade. */
+        vec3_t det;
+        bool predicted = false;
         vec3_t traj[GE_MAX_TRAJ];
-        int npts = ge_predict(origin, velocity, remain,
-                              ent_grav, ent_fric, traj, GE_MAX_TRAJ);
+        int npts = 0;
 
-        /* Draw trajectory line (red) */
-        const rgb_t traj_col = { 255, 40, 40 };
-        for (int j = 0; j < npts - 1; j++) {
-            vec2_t s1, s2;
-            bool v1 = world_to_screen(traj[j], s1);
-            bool v2 = world_to_screen(traj[j + 1], s2);
-            if (v1 && v2)
-                gl_drawline(s1[0], s1[1], s2[0], s2[1], 2.0f, traj_col);
+        if (move_spd >= GE_STOP_SPEED) {
+            float ent_grav = ent->curstate.gravity;
+            float ent_fric = ent->curstate.friction;
+            npts = ge_predict(origin, velocity, remain,
+                              ent_grav, ent_fric, traj, GE_MAX_TRAJ);
+            if (npts >= 1) {
+                vec_copy(det, traj[npts - 1]);
+                predicted = true;
+            }
+        }
+        if (!predicted)
+            vec_copy(det, origin);
+
+        /* Draw trajectory line (red) — only for an in-flight (predicted) grenade */
+        if (predicted) {
+            const rgb_t traj_col = { 255, 40, 40 };
+            for (int j = 0; j < npts - 1; j++) {
+                vec2_t s1, s2;
+                bool v1 = world_to_screen(traj[j], s1);
+                bool v2 = world_to_screen(traj[j + 1], s2);
+                if (v1 && v2)
+                    gl_drawline(s1[0], s1[1], s2[0], s2[1], 2.0f, traj_col);
+            }
         }
 
-        if (npts < 1)
-            continue;
+        /* Draw 3-D circle at detonation point (visual radius only; damage
+         * radius stays the real 450). 0 hides the circle. */
+        float circle_r = ge_circle_radius();
+        if (circle_r > 0.0f)
+            ge_draw_circle_3d(det, circle_r);
 
-        vec3_t det;
-        vec_copy(det, traj[npts - 1]);
+        /* Damage at the predicted detonation point; 0 if a wall blocks LOS */
+        float dmg = ge_compute_damage(det, local->origin);
 
-        /* Draw 3-D circle at detonation point */
-        ge_draw_circle_3d(det, GE_CIRCLE_RADIUS);
-
-        /* Damage estimation from current grenade position to player */
-        float dmg = ge_estimate_damage(origin, local->origin);
+        /* Periodic state log (rate-limited per slot) — verifies the LOS/damage
+         * behavior and the countdown lifecycle when debugging. */
+        if (cv_grenade_esp->value >= 2.0f &&
+            curtime - g_last_state_log[i] >= 0.5f) {
+            g_last_state_log[i] = curtime;
+            pmtrace_t tr;
+            bool blocked = ge_damage_los_blocked(det, local->origin, &tr);
+            printf("[ge] #%d state age=%.2f remain=%.2f mt=%d pred=%d "
+                   "org=(%.0f %.0f %.0f) det=(%.0f %.0f %.0f) "
+                   "ply=(%.0f %.0f %.0f) "
+                   "dmg=%.0f los_blocked=%d eye=%.0f frac=%.2f "
+                   "ent=%d ss=%d as=%d\n",
+                   i, age, remain, mt, predicted ? 1 : 0,
+                   origin[0], origin[1], origin[2],
+                   det[0], det[1], det[2],
+                   local->origin[0], local->origin[1], local->origin[2],
+                   dmg, blocked ? 1 : 0,
+                   ge_eye_height(), tr.fraction, tr.ent,
+                   tr.startsolid ? 1 : 0, tr.allsolid ? 1 : 0);
+        }
 
         /* Warning marker + timer */
         ge_draw_warning(det, dmg, remain);
-    }
-
-    /* Clear state for grenades no longer in the entity list this frame */
-    for (int i = maxcl + 1; i < GE_MAX_ENTS; i++) {
-        if (!g_seen_this_frame[i] && g_prev_valid[i])
-            g_prev_valid[i] = false;
     }
 }
