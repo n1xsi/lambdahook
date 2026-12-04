@@ -61,6 +61,8 @@ DECL_CVAR_EXTERN(fov_circle);
 DECL_CVAR_EXTERN(grenade_esp);
 DECL_CVAR_EXTERN(grenade_fuse);
 DECL_CVAR_EXTERN(grenade_circle);
+DECL_CVAR_EXTERN(grenade_trail);
+DECL_CVAR_EXTERN(grenade_throw_speed);
 
 /*----------------------------------------------------------------------------*/
 

@@ -34,6 +34,8 @@ DECL_CVAR(fov_circle);
 DECL_CVAR(grenade_esp);
 DECL_CVAR(grenade_fuse);
 DECL_CVAR(grenade_circle);
+DECL_CVAR(grenade_trail);
+DECL_CVAR(grenade_throw_speed);
 
 bool cvars_init(void) {
     REGISTER_CVAR(bhop, 0);
@@ -77,6 +79,13 @@ bool cvars_init(void) {
      * value and the circle now matches it by default. Set to 0 to hide the
      * circle, or lower it for a tighter visual aid. */
     REGISTER_CVAR(grenade_circle, 450);
+    /* Throw-trajectory preview: while the local player holds a grenade and
+     * holds fire (LMB), draw where it will fly. Independent of grenade_esp. */
+    REGISTER_CVAR(grenade_trail, 1);
+    /* Initial throw speed (units/s) used by the preview. Empirical DoD data
+     * puts a horizontal toss at ~650-700 u/s. Tune if the preview overshoots
+     * or undershoots the real landing point. */
+    REGISTER_CVAR(grenade_throw_speed, 700);
 
     return true;
 }
