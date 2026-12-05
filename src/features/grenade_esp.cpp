@@ -3,6 +3,7 @@
 #include "../include/globals.h"
 #include "../include/mathutil.h"
 #include "../include/util.h"
+#include "../include/entityutil.h"
 
 #include <math.h>
 #include <string.h>
@@ -26,6 +27,13 @@
 #define GE_CIRCLE_RADIUS  450.0f   /* default visual radius = real DoD (cv_grenade_circle) */
 #define GE_CIRCLE_SEGS    24
 #define GE_PI             3.14159265358979f
+/* Throw-preview defaults. Throw speed is empirical from DoD flight data
+ * (~650-700 u/s horizontal); override with cv_grenade_throw_speed. The
+ * preview reuses the same bounce sim as live grenades; gravity/friction are
+ * the standard GoldSrc projectile values. */
+#define GE_DEFAULT_THROW_SPEED 700.0f
+#define GE_PREVIEW_GRAVITY     1.0f
+#define GE_PREVIEW_FRICTION    0.8f
 /* Verified against DoD source + binary: gSkillData.plrDmgHandGrenade = 180.0
  * (dod.dll writes 0x43340000 to 0x10142574), and RadiusDamage uses
  * radius = dmg * 2.5 for DMG_BLAST -> 450. Linear falloff:
@@ -94,7 +102,8 @@ static bool ge_is_grenade_model(const char* name) {
             strstr(name, "mills")   != NULL ||
             strstr(name, "smoke")   != NULL ||
             strstr(name, "splode")  != NULL ||
-            strstr(name, "frag")    != NULL);
+            strstr(name, "frag")    != NULL ||
+            strstr(name, "satchel") != NULL);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -403,9 +412,99 @@ static void ge_recon(float curtime) {
 }
 
 /*----------------------------------------------------------------------------*/
+/* Throw-trajectory preview ("aim your throw").                               */
+/* While the local player holds a grenade AND holds fire (LMB), predict where  */
+/* it will fly and draw the trail. Direction = current view; speed is tunable  */
+/* (cv_grenade_throw_speed). Independent of the warning ESP (cv_grenade_esp).  */
+
+/* Is the local player holding a grenade? Checked via the view model, which is
+ * the first-person grenade model (v_grenade / v_mills / v_stick / v_satchel). */
+static bool ge_holding_grenade(void) {
+    cl_entity_t* vm = i_engine->GetViewModel();
+    if (!vm)
+        return false;
+
+    const char* name = ge_get_model_name(vm);
+    if ((!name || !name[0]) && vm->model)
+        name = (const char*)vm->model;   /* fallback: direct model pointer */
+
+    return (name != NULL) && ge_is_grenade_model(name);
+}
+
+static void ge_draw_throw_preview(void) {
+    if (!cv_grenade_trail || cv_grenade_trail->value == 0.0f)
+        return;
+
+    cl_entity_t* local = i_engine->GetLocalPlayer();
+    if (!local || !is_alive(local))
+        return;
+
+    /* Must be holding a grenade ... */
+    bool holding = ge_holding_grenade();
+
+    /* Diagnostic (esp>=2): show what the engine reports for the held weapon's
+     * view model, so the grenade detection can be confirmed / debugged. */
+    if (cv_grenade_esp && cv_grenade_esp->value >= 2.0f) {
+        static float last_diag = 0.0f;
+        float now = i_engine->GetClientTime();
+        if (now - last_diag >= 1.0f) {
+            last_diag = now;
+            cl_entity_t* vm = i_engine->GetViewModel();
+            const char* vmn = vm ? ge_get_model_name(vm) : NULL;
+            printf("[ge] trail vm=%-28s hold=%d lmb=%d\n",
+                   vmn ? vmn : "(none)",
+                   holding ? 1 : 0,
+                   (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0);
+        }
+    }
+
+    if (!holding)
+        return;
+
+    /* ... and holding fire. The engine overwrites cmd->buttons, so read the
+     * physical mouse state (same pattern as aimbot / tracers). */
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+        return;
+
+    /* Launch from the player's eyes. */
+    vec3_t eyes = { local->origin[0], local->origin[1],
+                    local->origin[2] + ge_eye_height() };
+
+    /* Direction = current view; speed = tunable throw speed. */
+    vec3_t viewangles;
+    i_engine->GetViewAngles(viewangles);
+    vec3_t fwd;
+    i_engine->pfnAngleVectors(viewangles, fwd, NULL, NULL);
+
+    float speed = (cv_grenade_throw_speed && cv_grenade_throw_speed->value > 0.0f)
+                  ? cv_grenade_throw_speed->value
+                  : GE_DEFAULT_THROW_SPEED;
+    vec3_t vel = { fwd[0] * speed, fwd[1] * speed, fwd[2] * speed };
+
+    /* Simulate the flight (gravity + bounce) until it stops or the fuse ends. */
+    vec3_t traj[GE_MAX_TRAJ];
+    int npts = ge_predict(eyes, vel, ge_fuse(),
+                          GE_PREVIEW_GRAVITY, GE_PREVIEW_FRICTION,
+                          traj, GE_MAX_TRAJ);
+    if (npts < 2)
+        return;
+
+    /* Draw the trail (white, to distinguish it from the red warning line). */
+    const rgb_t col = { 255, 255, 255 };
+    for (int j = 0; j < npts - 1; j++) {
+        vec2_t s1, s2;
+        if (world_to_screen(traj[j], s1) && world_to_screen(traj[j + 1], s2))
+            gl_drawline(s1[0], s1[1], s2[0], s2[1], 2.0f, col);
+    }
+}
+
+/*----------------------------------------------------------------------------*/
 /* Main entry point — called from h_HUD_Redraw                               */
 
 void grenade_esp(void) {
+    /* Throw-trajectory preview is independent of the warning ESP. */
+    ge_draw_throw_preview();
+
     if (!cv_grenade_esp || cv_grenade_esp->value == 0.0f)
         return;
 
