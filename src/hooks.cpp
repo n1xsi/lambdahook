@@ -12,6 +12,7 @@
 
 /* Normal VMT hooks */
 DECL_HOOK(CL_CreateMove);
+DECL_HOOK(HUD_PlayerMove);
 DECL_HOOK(HUD_Redraw);
 /* StudioRenderModel is a __thiscall vtable function.
  * We hook it as __fastcall (this in ecx, unused edx).
@@ -180,6 +181,8 @@ bool hooks_init(void) {
     /* Phase 1: VMT hooks on i_client */
     printf("  hooking CL_CreateMove...\n");
     HOOK(i_client, CL_CreateMove);
+    printf("  hooking HUD_PlayerMove...\n");
+    HOOK(i_client, HUD_PlayerMove);
     printf("  hooking HUD_Redraw...\n");
     HOOK(i_client, HUD_Redraw);
     printf("  hooking CalcRefdef...\n");
@@ -424,6 +427,25 @@ void hooks_restore(void) {
 }
 
 /*----------------------------------------------------------------------------*/
+
+/*----------------------------------------------------------------------------*/
+
+/* Capture the engine's playermove_t pointer directly from the engine's call.
+ * The pattern scan in globals.cpp (find_pmove_ptr) fails on DoD's client.dll,
+ * so this hook is the reliable source of i_pmove. The pointer belongs to the
+ * engine and stays valid between frames. */
+void h_HUD_PlayerMove(playermove_t* ppmove, int server) {
+    static int pm_log = 0;
+    if (ppmove) {
+        i_pmove = ppmove;
+        if (pm_log < 3) {
+            pm_log++;
+            printf("  HUD_PlayerMove hook#%d: ppmove=%p server=%d\n", pm_log,
+                   (void*)ppmove, server);
+        }
+    }
+    ORIGINAL(HUD_PlayerMove, ppmove, server);
+}
 
 /*----------------------------------------------------------------------------*/
 

@@ -78,6 +78,13 @@ typedef struct {
 #define PM_TRACELINE_PHYSENTSONLY 0
 #define PM_TRACELINE_ANYVISIBLE  1
 
+/* EV_PlayerTrace trace flags (mirrors common/pm_defs.h) */
+#define PM_NORMAL         0x00000000
+#define PM_STUDIO_IGNORE  0x00000001
+#define PM_STUDIO_BOX     0x00000002
+#define PM_GLASS_IGNORE   0x00000004
+#define PM_WORLD_ONLY     0x00000008
+
 /* Studio model limits */
 #define MAXSTUDIOBONES     128
 #define MAXSTUDIOCONTROLLERS 8
@@ -125,10 +132,10 @@ typedef struct usercmd_s {
     float forwardmove;
     float sidemove;
     float upmove;
-    int   lightlevel;
-    unsigned short buttons;
-    byte  impulse;
-    byte  weaponselect;
+    byte  lightlevel;       /* +28 */
+    unsigned short buttons; /* +30 */
+    byte  impulse;          /* +32 */
+    byte  weaponselect;     /* +33 */
     int   impact_index;
     vec3_t impact_position;
 } usercmd_t;
