@@ -6,6 +6,7 @@ DECL_CVAR(bhop);
 DECL_CVAR(autostrafe);
 DECL_CVAR(aimbot);
 DECL_CVAR(aimbot_fov);
+DECL_CVAR(psilent);
 DECL_CVAR(autoshoot);
 DECL_CVAR(esp);
 DECL_CVAR(esp_enemy_only);
@@ -42,6 +43,10 @@ bool cvars_init(void) {
     REGISTER_CVAR(autostrafe, 0);
     REGISTER_CVAR(aimbot, 0);
     REGISTER_CVAR(aimbot_fov, 10);
+    /* Silent aim: additive to cv_aimbot. 1 = silent (only cmd->viewangles is
+     * corrected, the crosshair never moves); 0 = ordinary visible aim (the
+     * local view is moved onto the target). */
+    REGISTER_CVAR(psilent, 0);
     REGISTER_CVAR(autoshoot, 0);
     REGISTER_CVAR(esp, 3);
     REGISTER_CVAR(esp_enemy_only, 0);
