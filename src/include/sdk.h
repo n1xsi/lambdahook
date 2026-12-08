@@ -8,6 +8,7 @@
  */
 
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <windows.h>
 #include <gl/gl.h>
@@ -528,6 +529,8 @@ typedef struct weapon_data_s {
     int    m_iWeaponState;
     int    iuser1;
     int    iuser2;
+    int    iuser3;
+    int    iuser4;
     float  fuser1;
     float  fuser2;
     float  fuser3;
@@ -539,6 +542,16 @@ typedef struct local_state_s {
     clientdata_t   client;
     weapon_data_t  weapondata[MAX_WEAPONS];
 } local_state_t;
+
+// GoldSrc prediction ABI: wrong strides read another weapon's fields silently.
+static_assert(sizeof(entity_state_t) == 0x154, "entity_state_t ABI mismatch");
+static_assert(sizeof(clientdata_t) == 0x1dc, "clientdata_t ABI mismatch");
+static_assert(sizeof(weapon_data_t) == 0x58, "weapon_data_t ABI mismatch");
+static_assert(offsetof(weapon_data_t, iuser3) == 0x40, "weapon_data_t user fields ABI mismatch");
+static_assert(offsetof(weapon_data_t, fuser1) == 0x48, "weapon_data_t float fields ABI mismatch");
+static_assert(offsetof(local_state_t, weapondata) == 0x330, "local_state_t ABI mismatch");
+static_assert(sizeof(local_state_t) == 0x1930, "local_state_t size ABI mismatch");
+
 
 /*===========================================================================
  * Player info

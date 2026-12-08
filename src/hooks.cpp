@@ -173,6 +173,20 @@ static void hooked_SetViewAngles(float* angles) {
     orig_SetViewAngles(angles);
 }
 
+// Client-side predicted weapon events otherwise use the rendered camera angles
+// (HUD_PlaybackEvent), even when their usercmd angles have been compensated.
+using PlaybackEventFn = decltype(cl_enginefunc_t::pfnPlaybackEvent);
+static PlaybackEventFn orig_PlaybackEvent = nullptr;
+static void hooked_PlaybackEvent(int flags, const edict_t* invoker,
+                                unsigned short event, float delay,
+                                float* origin, float* angles, float x, float y,
+                                int i1, int i2, int b1, int b2) {
+    float command_angles[3];
+    const bool use_command = nospread_event_angles(angles, command_angles, event, x, y);
+    orig_PlaybackEvent(flags, invoker, event, delay, origin,
+                      use_command ? command_angles : angles, x, y, i1, i2, b1, b2);
+}
+
 /*----------------------------------------------------------------------------*/
 
 bool hooks_init(void) {
@@ -387,11 +401,19 @@ bool hooks_init(void) {
 
     printf("lambdahook: hooks_init() done (minimal mode)\n");
 
-    nospread_recon(); /* static scan of client.dll for the shared PRNG */
+    nospread_recon();
+    if (nospread_supported_dod() && i_engine->pfnPlaybackEvent) {
+        orig_PlaybackEvent = i_engine->pfnPlaybackEvent;
+        i_engine->pfnPlaybackEvent = hooked_PlaybackEvent;
+        printf("[ns] v3 prediction event angles synchronized with compensated commands\n");
+    }
     return true;
 }
 
 void hooks_restore(void) {
+    if (orig_PlaybackEvent && i_engine->pfnPlaybackEvent == hooked_PlaybackEvent)
+        i_engine->pfnPlaybackEvent = orig_PlaybackEvent;
+    nospread_end_prediction();
     chams_unhook_hw();
     chams_restore();
 
@@ -517,9 +539,9 @@ void h_CL_CreateMove(float frametime, usercmd_t* cmd, int active) {
     bullet_tracers(cmd);
 
 
-    correct_movement(cmd, old_angles);
-    nospread_on_createmove(cmd);
     ang_clamp(&cmd->viewangles);
+    nospread_on_createmove(cmd, active);
+    correct_movement(cmd, old_angles);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -568,9 +590,11 @@ void h_CalcRefdef(ref_params_t* params) {
                    params->viewangles.x, params->viewangles.y);
         }
 
-        params->viewangles.x -= params->punchangle.x * 2;
-        params->viewangles.y -= params->punchangle.y * 2;
-        params->viewangles.z -= params->punchangle.z * 2;
+        // DoD adds punch once in V_CalcNormalRefdef; preserve the other games' path.
+        const float scale = nospread_supported_dod() ? 1.0f : 2.0f;
+        params->viewangles.x -= params->punchangle.x * scale;
+        params->viewangles.y -= params->punchangle.y * scale;
+        params->viewangles.z -= params->punchangle.z * scale;
     }
 }
 
@@ -579,36 +603,21 @@ void h_CalcRefdef(ref_params_t* params) {
 void h_HUD_PostRunCmd(struct local_state_s* from, struct local_state_s* to,
                       struct usercmd_s* cmd, int runfuncs, double time,
                       unsigned int random_seed) {
-    /* Publish the shared seed BEFORE the game runs weapon prediction, so the
-     * UTIL_SharedRandomFloat capture hook can correlate its base seed with it. */
-    g_ns_random_seed = random_seed;
-
-    /* [ns-seq] per-command seed trace: reveals how random_seed advances from one
-     * command to the next (need the per-command delta to predict the seed of the
-     * command being built in CL_CreateMove, before it is sent). */
-    {
-        static int ns_seq_log = 0;
-        static unsigned int ns_prev_seed = 0;
-        if (ns_seq_log < 120) {
-            ns_seq_log++;
-            int atk = (cmd->buttons & IN_ATTACK) ? 1 : 0;
-            printf("[ns-seq] #%d rf=%d rs=%u d=%d atk=%d\n",
-                   ns_seq_log, runfuncs, random_seed,
-                   (int)(random_seed - ns_prev_seed), atk);
-            fflush(stdout);
-        }
-        ns_prev_seed = random_seed;
-    }
-
+    // Prediction can replay or split a command; it is not the seed source for
+    // CL_CreateMove. nospread reads the current outgoing sequence directly.
+    nospread_begin_prediction(from, cmd, random_seed, runfuncs);
     ORIGINAL(HUD_PostRunCmd, from, to, cmd, runfuncs, time, random_seed);
+    nospread_end_prediction();
 
     if (runfuncs) {
-        nospread_note_fire_seed(random_seed);
+        nospread_observe_state(to, cmd, random_seed);
 
         g_flNextAttack = to->client.m_flNextAttack;
-        g_flNextPrimaryAttack =
-          to->weapondata[to->client.m_iId].m_flNextPrimaryAttack;
-        g_iClip = to->weapondata[to->client.m_iId].m_iClip;
+        const int weapon_id = to->client.m_iId;
+        const bool valid_weapon = weapon_id > 0 && weapon_id < MAX_WEAPONS;
+        g_flNextPrimaryAttack = valid_weapon ?
+          to->weapondata[weapon_id].m_flNextPrimaryAttack : 0.0f;
+        g_iClip = valid_weapon ? to->weapondata[weapon_id].m_iClip : 0;
 
         vec_copy(g_punchAngles, to->client.punchangle);
 
