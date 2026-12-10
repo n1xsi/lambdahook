@@ -28,10 +28,15 @@ void draw_fov_circle(void);
 
 /* src/features/nospread.cpp */
 void nospread_recon(void);
-void nospread_on_createmove(usercmd_t* cmd);
-void nospread_note_fire_seed(unsigned int random_seed);
-extern unsigned int g_ns_random_seed;
-extern float g_ns_last_cone;
+void nospread_on_createmove(usercmd_t* cmd, int active);
+bool nospread_supported_dod(void);
+void nospread_begin_prediction(const local_state_t* from, const usercmd_t* cmd,
+                               unsigned int random_seed, int runfuncs);
+void nospread_end_prediction(void);
+bool nospread_event_angles(const float* original, float* corrected,
+                           unsigned short event, float x, float y);
+void nospread_observe_state(const local_state_t* to, const usercmd_t* cmd,
+                           unsigned int random_seed);
 
 /* src/features/grenade_esp.cpp */
 void grenade_esp(void);

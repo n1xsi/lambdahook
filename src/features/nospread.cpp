@@ -1,516 +1,297 @@
 #include <windows.h>
-#include <stdio.h>
-#include <math.h>
-
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <cstddef>
 #include "../include/sdk.h"
 #include "../include/globals.h"
 #include "../include/cvars.h"
-#include "../include/detour.h"
 #include "features.h"
+#include "dod_spread_math.h"
+#include "dod_prediction_context.h"
 
-/* The standard GoldSrc/Half-Life shared-random seed table (256 entries).
- * Identical across HL/CS/DoD because it lives in the shared SDK code.
- * We embed it to (a) confirm DoD's client.dll uses it and (b) replicate
- * UTIL_SharedRandomFloat so we can predict the server's bullet spread. */
-static const unsigned int hl_seed_table[256] = {
-    28985, 27138, 26457, 9451, 17764, 10909, 28790, 8716, 6361, 4853, 17798, 21977, 19643, 20662, 10834, 20103,
-    27067, 28634, 18623, 25849, 8576, 26234, 23887, 18228, 32587, 4836, 3306, 1811, 3035, 24559, 18399, 315,
-    26766, 907, 24102, 12370, 9674, 2972, 10472, 16492, 22683, 11529, 27968, 30406, 13213, 2319, 23620, 16823,
-    10013, 23772, 21567, 1251, 19579, 20313, 18241, 30130, 8402, 20807, 27354, 7169, 21211, 17293, 5410, 19223,
-    10255, 22480, 27388, 9946, 15628, 24389, 17308, 2370, 9530, 31683, 25927, 23567, 11694, 26397, 32602, 15031,
-    18255, 17582, 1422, 28835, 23607, 12597, 20602, 10138, 5212, 1252, 10074, 23166, 19823, 31667, 5902, 24630,
-    18948, 14330, 14950, 8939, 23540, 21311, 22428, 22391, 3583, 29004, 30498, 18714, 4278, 2437, 22430, 3439,
-    28313, 23161, 25396, 13471, 19324, 15287, 2563, 18901, 13103, 16867, 9714, 14322, 15197, 26889, 19372, 26241,
-    31925, 14640, 11497, 8941, 10056, 6451, 28656, 10737, 13874, 17356, 8281, 25937, 1661, 4850, 7448, 12744,
-    21826, 5477, 10167, 16705, 26897, 8839, 30947, 27978, 27283, 24685, 32298, 3525, 12398, 28726, 9475, 10208,
-    617, 13467, 22287, 2376, 6097, 26312, 2974, 9114, 21787, 28010, 4725, 15387, 3274, 10762, 31695, 17320,
-    18324, 12441, 16801, 27376, 22464, 7500, 5666, 18144, 15314, 31914, 31627, 6495, 5226, 31203, 2331, 4668,
-    12650, 18275, 351, 7268, 31319, 30119, 7600, 2905, 13826, 11343, 13053, 15583, 30055, 31093, 5067, 761,
-    9685, 11070, 21369, 27155, 3663, 26542, 20169, 12161, 15411, 30401, 7580, 31784, 8985, 29367, 20989, 14203,
-    29694, 21167, 10337, 1706, 28578, 887, 3373, 19477, 14382, 675, 7033, 15111, 26138, 12252, 30996, 21409,
-    25678, 18555, 13256, 23316, 22407, 16727, 991, 9236, 5373, 29402, 6117, 15241, 27715, 19291, 19888, 19847
-};
+// Layout verified against the supplied Steam GoldSrc/DoD DLLs. An unknown
+// build is deliberately unsupported: no heuristic detours and no seed guess.
+namespace {
+constexpr std::size_t kSequence = 0x1408e30;
+constexpr std::size_t kMask = 0x31a230;
+constexpr std::size_t kCommands = 0x138f508;
+constexpr std::size_t kCommandStride = 0x4c;
+constexpr std::size_t kAccuracy = 0xca0c0;
+constexpr std::size_t kWeaponStride = 348;
+byte* engine = nullptr;
+byte* client = nullptr;
+bool ready = false;
+bool have_state = false;
+int weapon_id = 0;
+int weapon_state = 0;
+float health = 0;
+int clip = 0;
+dod_ns::Accuracy accuracy[41] = {};
 
-/*----------------------------------------------------------------------------*/
-/* Faithful re-implementation of the GoldSrc shared PRNG (from HL SDK util.cpp).
- * We keep our OWN seed state (ns_glSeed) instead of calling the game's
- * UTIL_SharedRandomFloat: the game's version writes the global glSeed via
- * U_Srand, so calling it out-of-band mid-frame would corrupt the engine's own
- * sequence. With a private state we can freely predict any (future) seed's
- * spread while leaving the game untouched. Verified identical in-range output
- * to the game via the [ns-rt] capture hook. */
+// Latest command is retained only for prediction diagnostics, never as the
+// seed source for a new command. Replayed/split commands may repeat a seed.
+unsigned int last_built_seed = 0;
+vec3_t last_built_angles = {};
+bool have_built = false;
+dod_ns::CommandHistory commands;
+const dod_ns::CommandRecord* prediction_command = nullptr;
 
-static unsigned int ns_glSeed = 0;
-
-static unsigned int ns_U_Random(void) {
-    ns_glSeed *= 69069;
-    ns_glSeed += hl_seed_table[ns_glSeed & 0xff];
-    return (++ns_glSeed & 0x0fffffff);
+template<class T> T read(const byte* base, std::size_t offset) {
+    T value;
+    std::memcpy(&value, base + offset, sizeof(value));
+    return value;
 }
-
-static void ns_U_Srand(unsigned int seed) {
-    ns_glSeed = hl_seed_table[seed & 0xff];
+bool build_matches(byte* base, DWORD stamp, DWORD size, DWORD checksum) {
+    if (!base) return false;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+        dos->e_lfanew > 0x1000) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    return nt->Signature == IMAGE_NT_SIGNATURE &&
+           nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386 &&
+           nt->FileHeader.TimeDateStamp == stamp &&
+           nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+           nt->OptionalHeader.SizeOfImage == size &&
+           nt->OptionalHeader.CheckSum == checksum;
 }
-
-/* float UTIL_SharedRandomFloat(seed, low, high) — bit-exact port.
- * Note the SDK quirk: `range` is an unsigned int, so (high-low) is truncated
- * to an integer. Spread always calls this with low/high = -0.5/0.5 (range 1),
- * and the per-weapon cone is applied by the caller afterwards. */
-static float ns_SharedRandomFloat(unsigned int seed, float low, float high) {
-    ns_U_Srand((unsigned int)((int)seed + *(int*)&low + *(int*)&high));
-    ns_U_Random();
-    ns_U_Random();
-    unsigned int range = (unsigned int)(high - low);
-    if (range == 0) return low;
-    unsigned int tensixrand = ns_U_Random() & 65535;
-    float offset = (float)tensixrand / 65536.0f;
-    return low + offset * range;
+bool operand_matches(byte* base, std::size_t at, const byte* opcode,
+                     std::size_t length, std::size_t target) {
+    return std::memcmp(base + at, opcode, length) == 0 &&
+           read<std::uintptr_t>(base, at + length) ==
+           reinterpret_cast<std::uintptr_t>(base + target);
 }
-
-/* int UTIL_SharedRandomLong(seed, low, high) — bit-exact port. */
-static int ns_SharedRandomLong(unsigned int seed, int low, int high) {
-    ns_U_Srand((unsigned int)((int)seed + low + high));
-    unsigned int range = (unsigned int)(high - low + 1);
-    if ((range - 1) == 0) return low;
-    unsigned int rnum = ns_U_Random();
-    unsigned int offset = rnum % range;
-    return low + (int)offset;
+bool readable(const void* ptr, std::size_t bytes) {
+    MEMORY_BASIC_INFORMATION m = {};
+    if (!ptr || !VirtualQuery(ptr, &m, sizeof(m)) || m.State != MEM_COMMIT ||
+        (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    const auto offset = reinterpret_cast<std::uintptr_t>(ptr) -
+                        reinterpret_cast<std::uintptr_t>(m.BaseAddress);
+    return offset <= m.RegionSize && bytes <= m.RegionSize - offset;
 }
-
-/*----------------------------------------------------------------------------*/
-/* Reconnaissance: statically confirm DoD's client.dll uses the standard HL
- * shared PRNG and locate the machinery so we can later hook it to extract the
- * per-weapon spread cone and predict/compensate bullet spread. No shooting
- * required — everything below is derived by scanning the loaded image once.
- * Findings are printed to stdout (redirected to C:\lambdahook-log.txt). */
-
-typedef unsigned char byte;
-
-/* Section/range info for the loaded module. */
-static byte* g_img_base = NULL;
-static size_t g_img_size = 0;
-static byte* g_text_beg = NULL;
-static byte* g_text_end = NULL;
-
-static void ns_resolve_ranges(void) {
-    g_img_base = (byte*)client_dll;
-    if (!g_img_base) return;
-
-    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)g_img_base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(g_img_base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
-
-    g_img_size = nt->OptionalHeader.SizeOfImage;
-
-    IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
-    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-        byte* va = g_img_base + sec[i].VirtualAddress;
-        size_t sz = sec[i].Misc.VirtualSize;
-        if (sz < sec[i].SizeOfRawData) sz = sec[i].SizeOfRawData;
-        if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) {
-            /* first (usually only) executable section = .text */
-            if (!g_text_beg) { g_text_beg = va; g_text_end = va + sz; }
-        }
+int current_weapon() {
+    // CHud::GetCurrentWeaponId -> CHudAmmo::GetCurrentWeaponId:
+    // HUD+0xd05c, current weapon pointer at +0x1c, id at +0x9c.
+    const byte* w = read<const byte*>(client, 0x1080b0 + 0xd05c + 0x1c);
+    return readable(w, 0xa0) ? read<int>(w, 0x9c) : -1;
+}
+// cv_nospread 2 enables a bounded runtime report, including rejected commands.
+// This does not bypass a failing validity check or fabricate compensation.
+void diagnose(const char* stage, const usercmd_t* cmd, int active) {
+    if (!cv_nospread || cv_nospread->value < 2.0f) return;
+    static DWORD last_tick = 0;
+    static bool first = true;
+    const DWORD now = GetTickCount();
+    if (!first && DWORD(now - last_tick) < 2000) return;
+    first = false;
+    last_tick = now;
+    unsigned seed = 0, mask = 0;
+    int connected = -1, demo = -1, observed = -1, selected = -1;
+    const void* expected = nullptr;
+    if (ready) {
+        seed = read<unsigned>(engine, kSequence);
+        mask = read<unsigned>(engine, kMask);
+        connected = read<int>(engine, 0x1408de0);
+        demo = read<int>(engine, 0x140e9f4);
+        observed = read<int>(client, 0xe88d4);
+        selected = current_weapon();
+        if (mask <= 63) expected = engine + kCommands + (seed & mask)*kCommandStride;
     }
+    std::printf("[ns-diag] stage=%s active=%d ready=%d conn=%d demo=%d "
+                "seed=%u mask=%u cmd=%p expected=%p cv=%.1f buttons=0x%x "
+                "have_state=%d weapon=%d hud_weapon=%d health=%.1f clip=%d "
+                "pmove=%p dead=%d spectator=%d observer=%d select=%d roll=%.4f\n",
+                stage, active, ready, connected, demo, seed, mask,
+                static_cast<const void*>(cmd), expected, cv_nospread->value,
+                cmd ? unsigned(static_cast<unsigned short>(cmd->buttons)) : 0,
+                have_state, weapon_id, selected, health, clip, static_cast<void*>(i_pmove),
+                i_pmove ? int(i_pmove->dead) : -1,
+                i_pmove ? int(i_pmove->spectator) : -1,
+                observed, cmd ? int(cmd->weaponselect) : -1,
+                cmd ? cmd->viewangles.z : 0.0f);
 }
 
-/* Find the start of the function containing `addr`. DoD's client.dll doesn't
- * always use double-int3 padding, so we combine heuristics walking backward:
- *   - stop just after 0xCC int3 padding, or after a ret (C3 / C2 imm16) that is
- *     followed by alignment padding (CC/90), returning the next real byte;
- *   - otherwise remember the nearest MSVC prologue (8B FF 55 8B EC hotpatch, or
- *     55 8B EC) and fall back to it. */
-static byte* ns_func_start(byte* addr) {
-    byte* limit = addr - 3072;
-    if (limit < g_text_beg) limit = g_text_beg;
-    byte* prologue = NULL;
-    for (byte* p = addr; p > limit; p--) {
-        /* int3 padding boundary */
-        if (p[-1] == 0xCC) {
-            /* skip any run of CC/90 alignment forward to the real start */
-            byte* q = p;
-            while (q < g_text_end && (*q == 0xCC || *q == 0x90)) q++;
-            return q;
-        }
-        /* ret near (C3) followed by padding => next func starts after padding */
-        if (p[-1] == 0xC3 && p < g_text_end && (*p == 0xCC || *p == 0x90)) {
-            byte* q = p;
-            while (q < g_text_end && (*q == 0xCC || *q == 0x90)) q++;
-            return q;
-        }
-        /* remember the nearest (first encountered going backward) prologue */
-        if (!prologue) {
-            if (p[0] == 0x8B && p[1] == 0xFF && p[2] == 0x55 && p[3] == 0x8B && p[4] == 0xEC)
-                prologue = p;
-            else if (p[0] == 0x55 && p[1] == 0x8B && p[2] == 0xEC)
-                prologue = p;
-        }
-    }
-    return prologue;
-}
+} // namespace
 
-/* Scan .text for CALL rel32 (E8) sites whose target == `callee`. Reports up to
- * `max` of them with the enclosing function start. */
-static void ns_report_callers(const char* label, byte* callee, int max) __attribute__((unused));
-static void ns_report_callers(const char* label, byte* callee, int max) {
-    if (!callee) return;
-    int found = 0;
-    for (byte* p = g_text_beg; p + 5 <= g_text_end && found < max; p++) {
-        if (*p != 0xE8) continue;
-        int rel = *(int*)(p + 1);
-        byte* tgt = p + 5 + rel;
-        if (tgt != callee) continue;
-        byte* fs = ns_func_start(p);
-        printf("[ns]   %s call-site: client+0x%X  (in func client+0x%X)\n",
-               label, (unsigned)(p - g_img_base),
-               fs ? (unsigned)(fs - g_img_base) : 0);
-        found++;
-    }
-    printf("[ns]   %s total call-sites: %d\n", label, found);
-    fflush(stdout);
-}
-
-static void ns_hexdump(const char* label, byte* p, int n) {
-    printf("[ns]   %s @client+0x%X:", label, (unsigned)(p - g_img_base));
-    for (int i = 0; i < n; i++) printf(" %02X", p[i]);
-    printf("\n");
-    fflush(stdout);
-}
-
-/* Count E8 rel32 CALL sites targeting `target` inside the function body that
- * begins at func_start (stops at CC padding or after scan_len bytes). Used to
- * tell UTIL_SharedRandomFloat (calls U_Random ~3x) from UTIL_SharedRandomLong
- * (calls it once). */
-static int ns_count_calls_to(byte* func_start, byte* target, int scan_len) {
-    if (!func_start || !target) return -1;
-    int n = 0;
-    for (byte* p = func_start; p < func_start + scan_len && p + 5 <= g_text_end; p++) {
-        /* stop at end-of-function: ret (C3) followed by int3/nop padding */
-        if (p[0] == 0xC3 && (p[1] == 0xCC || p[1] == 0x90)) break;
-        if (p[0] == 0xCC && (p[1] == 0xCC || p[1] == 0x90)) break;
-        if (*p != 0xE8) continue;
-        int rel = *(int*)(p + 1);
-        if (p + 5 + rel == target) n++;
-    }
-    return n;
-}
-
-/*----------------------------------------------------------------------------*/
-/* Runtime capture: once UTIL_SharedRandomFloat is located we detour it and log
- * (seed, low, high, return-value, caller) for the first N calls. Firing a
- * machine gun makes the fire code call it; this reveals DoD's exact seed
- * arithmetic (offset pattern) and whether the spread cone is baked into the
- * low/high args or applied separately in the caller — the last unknown before
- * we can predict and compensate spread. */
-
-DECL_DETOUR_TYPE(float, ns_sharedfloat, unsigned int, float, float)
-static detour_data_t g_sf_detour;
-static bool g_sf_hooked = false;
-static byte* g_sharedfloat = NULL;
-static int g_sf_log_count = 0;
-#define NS_SF_LOG_MAX 240
-
-/* Set from h_HUD_PostRunCmd right before the game runs weapon prediction, so we
- * can compare the spread base-seed hitting UTIL_SharedRandomFloat against the
- * engine's shared random_seed (the value that is identical on client & server).
- * If base == random_seed (+ small offset), we can predict spread at cmd-build
- * time and counter-rotate viewangles. */
-unsigned int g_ns_random_seed = 0;
-
-static float hk_sharedfloat(unsigned int seed, float low, float high) {    void* ret = __builtin_return_address(0);
-    float r = 0.0f;
-    GET_ORIGINAL(g_sf_detour, r, ns_sharedfloat, seed, low, high);
-    if (g_sf_log_count < NS_SF_LOG_MAX) {
-        g_sf_log_count++;
-        printf("[ns-rt] SF #%d seed=%u (rs=%u, seed-rs=%d) low=%.4f high=%.4f -> %.5f caller=client+0x%X\n",
-               g_sf_log_count, seed, g_ns_random_seed,
-               (int)(seed - g_ns_random_seed), low, high, r,
-               (unsigned)((byte*)ret - g_img_base));
-        fflush(stdout);
-    }
-    return r;
-}
-
-void nospread_prng_selftest(void);
-
-/*----------------------------------------------------------------------------*/
-/* Spread compensation.
- *
- * The spread generator ComputeSpread(out, ..., cone, ..., flag, seed) @0x12CF0
- * produces out=(x*cone, y*cone, 0) with
- *   x = SF(seed+0)+SF(seed+1),  y = SF(seed+2)+SF(seed+3)
- * and is run identically on client and (authoritatively) server from the shared
- * `seed` == the command's random_seed. We can't touch the server's copy, so we
- * counter-rotate cmd->viewangles in CL_CreateMove BEFORE the command is sent, so
- * that after the server re-adds the same spread the net direction is our true aim.
- *
- * Two live-measured facts make this possible:
- *   - base seed == HUD_PostRunCmd's random_seed exactly, and it increments by +1
- *     per command (rf==1). So the command being built in CL_CreateMove will use
- *     seed = (last rf==1 seed) + 1.
- *   - our PRNG port reproduces the game's SF outputs bit-exactly.
- *
- * `cone` is a per-weapon/stance parameter passed into ComputeSpread; we capture
- * the latest value live by hooking ComputeSpread. */
-
-typedef void (__attribute__((stdcall)) * ns_cs_t)(
-    void*, int, int, int, int, int, int, float, int, int, int, int, int, unsigned int);
-
-static detour_data_t g_cs_detour;
-static bool  g_cs_hooked = false;
-static byte* g_computespread = NULL;
-
-float        g_ns_last_cone     = 0.0f;  /* latest cone seen by ComputeSpread   */
-unsigned int g_ns_last_cs_seed  = 0;     /* last seed that hit ComputeSpread     */
-bool         g_ns_has_cs_seed   = false; /* true once we've seen at least 1 shot */
-unsigned int g_ns_predicted_seed = 0;    /* what CL_CreateMove predicted for now */
-static int   g_cs_log = 0;
-
-/* The compensation offsets computed inside CL_CreateMove for this frame.
- * ComputeSpread will read these and zero them out after use. */
-static float g_ns_comp_dyaw   = 0.0f;
-static float g_ns_comp_dpitch = 0.0f;
-static bool  g_ns_comp_pending = false;
-
-static void __attribute__((stdcall)) hk_computespread(
-    void* out, int a1, int a2, int a3, int a4, int a5, int a6,
-    float cone, int a8, int a9, int a10, int a11, int flag, unsigned int seed) {
-    g_ns_last_cone = cone;
-
-    if (!g_ns_has_cs_seed || seed != g_ns_last_cs_seed) {
-        g_ns_last_cs_seed = seed;
-        g_ns_has_cs_seed  = true;
-    }
-
-    detour_del(&g_cs_detour);
-    ((ns_cs_t)g_cs_detour.orig)(out, a1, a2, a3, a4, a5, a6,
-                                cone, a8, a9, a10, a11, flag, seed);
-    detour_add(&g_cs_detour);
-
-    float* o = (float*)out;
-
-    if (g_cs_log < 80) {
-        g_cs_log++;
-        printf("[ns-cs] #%d seed=%u cone=%.5f flag=%d out=(%.5f,%.5f,%.5f)\n",
-               g_cs_log, seed, cone, flag, o[0], o[1], o[2]);
-        fflush(stdout);
-    }
-
-    /* Nospread: zero out the spread vector so the bullet goes straight. */
-    if (cv_nospread && cv_nospread->value != 0.0f && flag != 0) {
-        static int zlog = 0;
-        if (zlog < 40) {
-            zlog++;
-            printf("[ns-zero] #%d zeroed spread (was %.5f,%.5f)\n", zlog, o[0], o[1]);
-            fflush(stdout);
-        }
-        o[0] = 0.0f;
-        o[1] = 0.0f;
-        o[2] = 0.0f;
-    }
-}
-
-/* ComputeSpread is the (single) function that CALLs UTIL_SharedRandomFloat; it
- * does so 4x. Find it by the enclosing-function of the E8 call-sites to it. */
-static byte* ns_find_computespread(void) {
-    if (!g_sharedfloat) return NULL;
-    byte* cand[16];
-    int   cnt[16];
-    int   nc = 0;
-    for (byte* p = g_text_beg; p + 5 <= g_text_end; p++) {
-        if (*p != 0xE8) continue;
-        int rel = *(int*)(p + 1);
-        if (p + 5 + rel != g_sharedfloat) continue;
-        byte* fs = ns_func_start(p);
-        if (!fs) continue;
-        int i;
-        for (i = 0; i < nc; i++)
-            if (cand[i] == fs) { cnt[i]++; break; }
-        if (i == nc && nc < 16) { cand[nc] = fs; cnt[nc] = 1; nc++; }
-    }
-    byte* best = NULL;
-    int   bestcnt = 0;
-    for (int i = 0; i < nc; i++)
-        if (cnt[i] > bestcnt) { bestcnt = cnt[i]; best = cand[i]; }
-    printf("[ns] ComputeSpread candidate client+0x%X (SF call-sites=%d)\n",
-           best ? (unsigned)(best - g_img_base) : 0, bestcnt);
-    return best;
-}
-
-static void ns_install_computespread_hook(void) {
-    g_computespread = ns_find_computespread();
-    if (!g_computespread) {
-        printf("[ns] ComputeSpread not found; cone capture unavailable\n");
+void nospread_recon() {
+    engine = static_cast<byte*>(hw);
+    client = reinterpret_cast<byte*>(client_dll);
+    ready = false;
+    have_state = have_built = false;
+    commands = {};
+    prediction_command = nullptr;
+    static_assert(sizeof(void*) == 4, "DoD profile is x86 only");
+    static_assert(sizeof(usercmd_t) == 0x34, "usercmd ABI mismatch");
+    static_assert(offsetof(usercmd_t, viewangles) == 4, "usercmd ABI mismatch");
+    static_assert(offsetof(usercmd_t, buttons) == 0x1e, "usercmd ABI mismatch");
+    if (!build_matches(engine, 0x670493da, 0x14aa000, 0x3799ef) ||
+        !build_matches(client, 0x5f28ce96, 0x1b4000, 0xf0c77)) {
+        std::printf("[ns] unsupported DLL build; command compensation disabled\n");
         return;
     }
-    detour_init(&g_cs_detour, (void*)g_computespread, (void*)hk_computespread);
-    if (detour_add(&g_cs_detour)) {
-        g_cs_hooked = true;
-        printf("[ns] hook INSTALLED on ComputeSpread @client+0x%X\n",
-               (unsigned)(g_computespread - g_img_base));
-    } else {
-        printf("[ns] detour_add FAILED on ComputeSpread\n");
-    }
-    fflush(stdout);
-}
-
-/* Called from h_HUD_PostRunCmd(runfuncs==1) — kept for interface compat. */
-void nospread_note_fire_seed(unsigned int random_seed) {
-    (void)random_seed;
-}
-
-/* No longer needed — spread is zeroed directly in ComputeSpread hook. */
-void nospread_on_createmove(usercmd_t* cmd) {
-    (void)cmd;
-}
-
-/*----------------------------------------------------------------------------*/
-
-void nospread_recon(void) {
-    ns_resolve_ranges();
-    printf("\n[ns] ===== nospread recon =====\n");
-    if (!g_img_base || !g_text_beg) {
-        printf("[ns] FAILED to resolve client.dll ranges (base=%p)\n", g_img_base);
-        fflush(stdout);
+    const byte and_ecx[] = {0x23, 0x0d}, add_edi[] = {0x81, 0xc7};
+    const byte fld[] = {0xd9, 0x05}, load_ecx[] = {0x8b, 0x0d};
+    // Check relocated instructions as well as PE metadata.
+    if (!operand_matches(engine, 0x1a3b90, and_ecx, 2, kSequence) ||
+        !operand_matches(engine, 0x1a3bb3, add_edi, 2, kCommands) ||
+        !operand_matches(client, 0x11a00, fld, 2, 0xea47c) ||
+        !operand_matches(client, 0x22ba0, load_ecx, 2, 0xe88dc) ||
+        std::memcmp(client + kAccuracy + 3*kWeaponStride,
+                    "models/p_colt.mdl", 18) != 0) {
+        std::printf("[ns] DLL instruction/layout validation failed; disabled\n");
         return;
     }
-    printf("[ns] client.dll base=%p size=0x%X  .text=0x%X..0x%X\n",
-           g_img_base, (unsigned)g_img_size,
-           (unsigned)(g_text_beg - g_img_base), (unsigned)(g_text_end - g_img_base));
-
-    /* --- 1. Confirm & locate seed_table (match first 16 entries) --- */
-    byte* stbl = NULL;
-    {
-        const byte* pat = (const byte*)hl_seed_table;
-        const int patlen = 16 * sizeof(unsigned int); /* 64 bytes */
-        for (byte* p = g_img_base; p + patlen <= g_img_base + g_img_size; p += 4) {
-            if (memcmp(p, pat, patlen) == 0) { stbl = p; break; }
-        }
+    for (int id = 0; id < 41; ++id) {
+        const std::size_t at = kAccuracy + id*kWeaponStride + 336;
+        accuracy[id] = read<dod_ns::Accuracy>(client, at);
     }
-    if (stbl) {
-        printf("[ns] seed_table FOUND at client+0x%X (DoD uses standard HL PRNG)\n",
-               (unsigned)(stbl - g_img_base));
-    } else {
-        printf("[ns] seed_table NOT FOUND (unexpected; DoD may inline or relocate it)\n");
-    }
-    fflush(stdout);
-
-    /* --- 2+3. Identify U_Random and U_Srand from the (usually two) functions
-     *   that reference seed_table. DoD strength-reduces the *69069 multiply into
-     *   lea chains, so the 69069 immediate is absent — instead we classify
-     *   structurally: U_Srand starts by loading & masking its first stack arg
-     *   (mov eax,[esp+4]; and eax,0xFF  =>  8B 44 24 04 25 FF 00 00 00), while
-     *   U_Random (void) hashes the glSeed global. The other referencer is
-     *   U_Random. --- */
-    byte* urandom = NULL;
-    byte* usrand = NULL;
-    if (stbl) {
-        byte* funcs[8];
-        int nf = 0;
-        for (byte* p = g_text_beg; p + 4 <= g_text_end; p++) {
-            if (*(byte**)p != stbl) continue;
-            byte* fs = ns_func_start(p);
-            if (!fs) continue;
-            bool dup = false;
-            for (int i = 0; i < nf; i++) if (funcs[i] == fs) { dup = true; break; }
-            if (dup) continue;
-            if (nf < 8) funcs[nf++] = fs;
-            printf("[ns] seed_table ref at client+0x%X (func client+0x%X)\n",
-                   (unsigned)(p - g_img_base), (unsigned)(fs - g_img_base));
-            ns_hexdump("  func start", fs, 20);
-        }
-        for (int i = 0; i < nf; i++) {
-            byte* f = funcs[i];
-            /* mov eax,[esp+4] ; and eax,0xFF  => U_Srand */
-            if (!usrand && f[0] == 0x8B && f[1] == 0x44 && f[2] == 0x24 && f[3] == 0x04 &&
-                f[4] == 0x25 && f[5] == 0xFF)
-                usrand = f;
-            else if (!urandom)
-                urandom = f;
-        }
-        /* fallbacks if the signature shifted */
-        if (!usrand && nf == 2) usrand = (funcs[0] == urandom) ? funcs[1] : funcs[0];
-        if (!urandom && nf == 2) urandom = (funcs[0] == usrand) ? funcs[1] : funcs[0];
-    }
-    printf("[ns] U_Random=client+0x%X  U_Srand=client+0x%X\n",
-           urandom ? (unsigned)(urandom - g_img_base) : 0,
-           usrand ? (unsigned)(usrand - g_img_base) : 0);
-    fflush(stdout);
-
-    /* --- 4. Callers of U_Srand = UTIL_SharedRandomFloat + UTIL_SharedRandomLong.
-     *        Classify each by how many times it calls U_Random (Float ~3, Long 1)
-     *        and install a runtime logging detour on the Float variant. --- */
-    if (usrand) {
-        printf("[ns] U_Srand start=client+0x%X ; classifying callers (Shared* funcs):\n",
-               (unsigned)(usrand - g_img_base));
-        byte* callers[32];
-        int urcalls[32];
-        int ncall = 0;
-        for (byte* p = g_text_beg; p + 5 <= g_text_end && ncall < 32; p++) {
-            if (*p != 0xE8) continue;
-            int rel = *(int*)(p + 1);
-            if (p + 5 + rel != usrand) continue;
-            byte* fs = ns_func_start(p);
-            if (!fs) continue;
-            bool dup = false;
-            for (int i = 0; i < ncall; i++) if (callers[i] == fs) { dup = true; break; }
-            if (dup) continue;
-            int urc = ns_count_calls_to(fs, urandom, 512);
-            const char* kind = (urc >= 2) ? "UTIL_SharedRandomFloat"
-                             : (urc == 1) ? "UTIL_SharedRandomLong" : "?";
-            printf("[ns]   Shared* func client+0x%X  U_Random-calls=%d  -> %s\n",
-                   (unsigned)(fs - g_img_base), urc, kind);
-            ns_hexdump("    body", fs, 24);
-            callers[ncall] = fs;
-            urcalls[ncall] = urc;
-            ncall++;
-        }
-        /* pick Float: the caller with the most U_Random calls */
-        int best = -1;
-        for (int i = 0; i < ncall; i++)
-            if (best < 0 || urcalls[i] > urcalls[best]) best = i;
-        if (best >= 0 && urcalls[best] >= 2) g_sharedfloat = callers[best];
-        fflush(stdout);
-    } else {
-        printf("[ns] U_Srand not isolated; cannot enumerate Shared* funcs this pass\n");
-        fflush(stdout);
-    }
-
-    /* --- 5. Install runtime capture hook on UTIL_SharedRandomFloat --- */
-    if (g_sharedfloat) {
-        detour_init(&g_sf_detour, (void*)g_sharedfloat, (void*)hk_sharedfloat);
-        if (detour_add(&g_sf_detour)) {
-            g_sf_hooked = true;
-            printf("[ns] runtime hook INSTALLED on UTIL_SharedRandomFloat @client+0x%X\n",
-                   (unsigned)(g_sharedfloat - g_img_base));
-            printf("[ns] >>> now FIRE a machine gun a few bursts, then send me the log <<<\n");
-        } else {
-            printf("[ns] detour_add FAILED on UTIL_SharedRandomFloat\n");
-        }
-    } else {
-        printf("[ns] UTIL_SharedRandomFloat not identified; no runtime hook installed\n");
-    }
-    fflush(stdout);
-
-    printf("[ns] ===== recon done =====\n\n");
-    fflush(stdout);
-    ns_install_computespread_hook();
-    nospread_prng_selftest();
+    ready = true;
+    std::printf("[ns] ABI v3: weapon_data=%u local_state=%u weapondata_offset=%u\n",
+                unsigned(sizeof(weapon_data_t)), unsigned(sizeof(local_state_t)),
+                unsigned(offsetof(local_state_t, weapondata)));
+    std::printf("[ns] verified Steam DoD profile: outgoing command seed, "
+                "live weapon table; first-bullet compensation (MG42 seed+0)\n");
 }
 
-/* Emit reference PRNG outputs so that, once the [ns-rt] capture shows the
- * game's own (seed, low, high) -> result, we can confirm our private port is
- * bit-identical (and thus safe to use for prediction). */
-void nospread_prng_selftest(void) {
-    printf("[ns] PRNG self-test (our private port):\n");
-    for (unsigned s = 0; s < 4; s++) {
-        float a = ns_SharedRandomFloat(s, -0.5f, 0.5f);
-        float b = ns_SharedRandomFloat(s + 1, -0.5f, 0.5f);
-        printf("[ns]   SharedFloat(seed=%u,-0.5,0.5)=%.6f  seed=%u -> %.6f\n",
-               s, a, s + 1, b);
+bool nospread_supported_dod() { return ready; }
+
+void nospread_begin_prediction(const local_state_t* from, const usercmd_t* cmd,
+                               unsigned int seed, int runfuncs) {
+    prediction_command = nullptr;
+    if (!ready || !from || !cmd || !runfuncs || !cv_nospread ||
+        cv_nospread->value == 0.0f) return;
+    prediction_command = commands.find(seed, from->client.m_iId,
+                                      {cmd->viewangles.x, cmd->viewangles.y});
+    if (cv_nospread->value >= 2.0f && (cmd->buttons & IN_ATTACK)) {
+        static unsigned logged = 0;
+        if (logged++ < 32)
+            std::printf("[ns-predict] seed=%u weapon=%d matched_command=%d\n",
+                        seed, from->client.m_iId, prediction_command != nullptr);
     }
-    printf("[ns]   SharedLong(seed=0,0,100)=%d  (seed=1)=%d\n",
-           ns_SharedRandomLong(0, 0, 100), ns_SharedRandomLong(1, 0, 100));
-    fflush(stdout);
+}
+
+void nospread_end_prediction() { prediction_command = nullptr; }
+
+bool nospread_event_angles(const float* original, float* corrected,
+                           unsigned short event, float x, float y) {
+    dod_ns::Angles angles;
+    if (!ready || !original || !corrected ||
+        !dod_ns::event_angles(prediction_command, angles)) return false;
+    corrected[0] = angles.pitch;
+    corrected[1] = angles.yaw;
+    corrected[2] = 0.0f;
+    if (cv_nospread && cv_nospread->value >= 2.0f) {
+        static unsigned logged = 0;
+        // Bounded capture of actual prediction-event payloads. These remain
+        // unchanged: rotating the basis must never zero the spread payload.
+        if (logged++ < 96) {
+            const auto& r = *prediction_command;
+            const bool match = std::abs(x-r.spread.x) < 0.000001f &&
+                               std::abs(y-r.spread.y) < 0.000001f;
+            std::printf("[ns-event] seed=%u weapon=%d event=%u "
+                        "original=(%.5f,%.5f) command=(%.5f,%.5f) "
+                        "payload=(%.6f,%.6f) model=(%.6f,%.6f) primary_match=%d\n",
+                        r.seed, r.weapon, unsigned(event), original[0], original[1],
+                        angles.pitch, angles.yaw, x, y, r.spread.x, r.spread.y, match);
+        }
+    }
+    return true;
+}
+
+void nospread_observe_state(const local_state_t* to, const usercmd_t* cmd,
+                           unsigned int seed) {
+    if (!ready || !to || !cmd) return;
+    // Validate the id before indexing weapondata, including during map changes.
+    const int id = to->client.m_iId;
+    have_state = id > 0 && id < MAX_WEAPONS;
+    if (cv_nospread && cv_nospread->value >= 2.0f) {
+        static int previous_id = -999, logged = 0;
+        if (id != previous_id && logged++ < 32) {
+            previous_id = id;
+            std::printf("[ns-state] seed=%u weapon=%d valid=%d health=%.1f clip=%d\n",
+                        seed, id, have_state, to->client.health,
+                        have_state ? to->weapondata[id].m_iClip : -1);
+        }
+    }
+    if (!have_state) return;
+    weapon_id = id;
+    weapon_state = to->weapondata[id].m_iWeaponState;
+    health = to->client.health;
+    clip = to->weapondata[id].m_iClip;
+    if (have_built && cmd->viewangles.x == last_built_angles.x &&
+        cmd->viewangles.y == last_built_angles.y) {
+        static int logged = 0;
+        if (logged++ < 12)
+            std::printf("[ns-check] built=%u predicted=%u match=%d\n",
+                        last_built_seed, seed, last_built_seed == seed);
+    }
+}
+
+void nospread_on_createmove(usercmd_t* cmd, int active) {
+    if (!ready || !cmd || !active) { diagnose("entry", cmd, active); return; }
+    if (read<int>(engine, 0x1408de0) != 5 || // ca_active
+        read<int>(engine, 0x140e9f4) != 0) { // demo playback
+        have_state = have_built = false;
+        commands = {};
+        prediction_command = nullptr;
+        diagnose("connection_or_demo", cmd, active);
+        return;
+    }
+    const auto seed = read<unsigned int>(engine, kSequence);
+    const auto mask = read<unsigned int>(engine, kMask);
+    if (mask == 0 || mask > 63 || (mask & (mask + 1u)) != 0) {
+        diagnose("mask", cmd, active); return;
+    }
+    // CL_Move passes the current ring entry to CL_CreateMove before incrementing
+    // outgoing_sequence. The same sequence is passed to CL_RunUsercmd/PRNG.
+    if (reinterpret_cast<byte*>(cmd) !=
+        engine + kCommands + (seed & mask)*kCommandStride) {
+        diagnose("command_ring", cmd, active); return;
+    }
+
+    if (!cv_nospread || cv_nospread->value == 0.0f) return;
+    if (!(cmd->buttons & IN_ATTACK)) { diagnose("not_attacking", cmd, active); return; }
+    if (!have_state) { diagnose("prediction_state", cmd, active); return; }
+    if (health <= 0) { diagnose("health", cmd, active); return; }
+    if (clip <= 0) { diagnose("clip", cmd, active); return; }
+    if (!i_pmove || i_pmove->dead || i_pmove->spectator ||
+        read<int>(client, 0xe88d4) != 0) {
+        diagnose("player_state", cmd, active); return;
+    }
+    if (cmd->weaponselect || current_weapon() != weapon_id) {
+        diagnose("weapon_selection", cmd, active); return;
+    }
+    if (!dod_ns::firearm(weapon_id) || std::abs(cmd->viewangles.z) > 0.001f) {
+        diagnose("weapon_or_roll", cmd, active); return;
+    }
+    const bool deployed = read<int>(client, 0xe88dc) == 2 ||
+                          read<int>(client, 0xea46c) == 2;
+    const float fov = read<float>(client, 0xea47c);
+    const vec3_t v = i_pmove->velocity;
+    const double speed2 = double(v.x)*v.x + double(v.y)*v.y + double(v.z)*v.z;
+    if (!std::isfinite(speed2) || !std::isfinite(fov)) {
+        diagnose("nonfinite_state", cmd, active); return;
+    }
+    const float cone = dod_ns::cone(weapon_id, weapon_state, deployed,
+                                    fov > 0.0f, speed2 > 45.0*45.0, accuracy);
+    if (!std::isfinite(cone) || cone < 0 || cone > 1) {
+        diagnose("cone", cmd, active); return;
+    }
+    const auto spread = dod_ns::spread(seed, cone);
+    dod_ns::Angles corrected;
+    if (!dod_ns::inverse({cmd->viewangles.x, cmd->viewangles.y}, spread, corrected)) {
+        diagnose("angle_limit", cmd, active); return;
+    }
+    commands.store(seed, weapon_id, {cmd->viewangles.x, cmd->viewangles.y},
+                   corrected, spread);
+    cmd->viewangles.x = corrected.pitch;
+    cmd->viewangles.y = corrected.yaw;
+    last_built_seed = seed;
+    last_built_angles = cmd->viewangles;
+    have_built = true;
+    diagnose("applied", cmd, active);
+    static int logged = 0;
+    if (logged++ < 24)
+        std::printf("[ns-cmd] seed=%u weapon=%d cone=%.6f spread=(%.6f,%.6f)\n",
+                    seed, weapon_id, cone, spread.x, spread.y);
 }
