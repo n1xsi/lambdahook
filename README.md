@@ -1,6 +1,5 @@
 <h1 align="center">
   <img width="20%" src="https://github.com/user-attachments/assets/fabd9837-fd04-400e-b139-1e844a59a8d0" alt="logo"/>
-
   
   lambdahook
 
@@ -14,8 +13,9 @@ Windows cheat for GoldSRC-games updated for 25th Anniversary Update.
 Based on [8dcc](https://github.com/8dcc/hl-cheat) and [UnkwUsr](https://github.com/UnkwUsr/hlhax) sources. They didn't want to update the sources, so I did it myself and made some improvements. Also special thanks to [whamemer](https://github.com/whamemer/dod13-client).
 
 > [!WARNING]
-> Cheat is under development.
-> I’m trying to update the old hooks and functions to match the new update for all goldsrc games.
+> Cheat is under development!
+> I’m updating the hooks and features to match the new update for all goldsrc games.
+> Also I'm adding smth new 👀.
 
 ## Available features
 
@@ -40,23 +40,31 @@ Based on [8dcc](https://github.com/8dcc/hl-cheat) and [UnkwUsr](https://github.c
 * **Crosshair overlay**.
 
 > [!NOTE]
-> If your ESP works incorrectly in DoD - just press button "M" to toggle map and fix ESP with boxes and names.
+> If your ESP or Grenade warning works incorrectly in DoD - just press button "M" one/two times.
 
-### Also cheat has its own **injector**:
-compile [injector.c](injector/inject.c) ⟶ add built cheat dll to the same dir ⟶ start game ⟶ start inject.exe
+## How to cheat
 
-## Logs
-Logs about inject, hooks and some features are written here: `C:\lambdahook-log.txt`
+On Windows 10 I use `mingw32` with cmake. So you need to do this things:
 
-Also you can debug everything about grenade prediction in console (`cv_grenade_esp 2`).
+1. Compile [injector.c](injector/inject.c):
+```bash
+$env:PATH = "C:\msys64\mingw32\bin;$env:PATH"; gcc -O2 -static -o "C:\path\to\lambdahook\injector\inject.exe" "C:\path\to\lambdahook\injector\inject.c"
+```
 
-## How to build
-
-In windows 10 I use `mingw32` with cmake:
+2. Build lambdahook dll:
 ```bash
 $env:PATH = "C:\msys64\mingw32\bin;$env:PATH"; cmake --build "C:\path\to\lambdahook\build"
 ```
 
-Result will be here: `lambdahook/build/bin/liblambdahook.dll`
+Or download the ready‑made dll of cheat in the [releases](https://github.com/n1xsi/lambdahook/releases) page.
 
-Also you can use the finished dll of cheat in [releases](https://github.com/n1xsi/lambdahook/releases) page.
+3. Add cheat dll to the same dir as injector
+
+4. Start game
+
+5. Run injector.exe
+
+## Logs
+Logs about inject, hooks and some features are written here: `C:\lambdahook-log.txt`
+
+Also you can debug everything about grenade prediction in console (`cv_grenade_esp 2`) or smth about nospread feature (`cv_nospread 2`).
